@@ -10,6 +10,8 @@ namespace Questionable.Controller.Steps.Shared;
 // TODO: refactor — heavy nesting (95 lines indented ≥6 levels, max indent 10 levels). Top priority.
 internal static class AetheryteShortcut
 {
+    // Use the same landing radius as MoveAwayFromAetheryteExecutor, not the NPC's interaction range.
+    private const float AetheryteArrivalDistance = 20f;
     public static HashSet<uint> Territories = [212, 351, 128, 131, 133, 419];
     internal sealed class Factory(
         AetheryteData aetheryteData,
@@ -174,27 +176,62 @@ internal static class AetheryteShortcut
         ExtraConditionUtils extraConditionUtils,
         QuestRegistry questRegistry) : TaskExecutor<Task>
     {
+        // Allow one repeat of a missed cast, not an unbounded loop of paid teleports.
+        private const int MaxTeleportAttempts = 2;
+        private static readonly TimeSpan TeleportPollInterval = TimeSpan.FromSeconds(1);
         private DateTime _continueAt;
-        private bool _teleported;
         private bool _societyPause;
-        private uint _overrideExpectedTerritoryId;
+        private uint? _overrideExpectedTerritoryId;
+        private uint _departureTerritoryId;
+        private int _teleportAttempts;
+        private bool _recheckingLanding;
 
         protected override bool Start() => !ShouldSkipTeleport();
 
         public override ETaskResult Update()
         {
-            if (DateTime.Now < _continueAt)
+            uint territoryId = clientState.TerritoryType;
+            if (DateTime.Now < _continueAt || territoryId == 0 || condition[ConditionFlag.Casting] ||
+                condition[ConditionFlag.BetweenAreas] || condition[ConditionFlag.BetweenAreas51] ||
+                objectTable.LocalPlayer is not { IsTargetable: true } player)
                 return ETaskResult.StillRunning;
 
-            if (!_teleported)
+            if (_teleportAttempts > 0)
             {
-                _teleported = DoTeleport();
-                return ETaskResult.StillRunning;
+                if (territoryId != (_overrideExpectedTerritoryId ?? Task.ExpectedTerritoryId))
+                    return ETaskResult.StillRunning;
+
+                // An accepted cast is not proof of arrival: a same-zone teleport never changes the territory ID.
+                if (territoryId != _departureTerritoryId)
+                    return ETaskResult.TaskComplete;
+
+                float distance = aetheryteData.CalculateDistance(player.Position, territoryId, Task.targetAetheryte);
+                if (distance < AetheryteArrivalDistance)
+                    return ETaskResult.TaskComplete;
+                if (distance == float.MaxValue || !float.IsFinite(distance))
+                    throw new TaskException($"Cannot verify the landing position for {Task.targetAetheryte}.");
+
+                // Recheck on the normal cooldown poll before retrying or failing a delayed landing.
+                if (!_recheckingLanding)
+                {
+                    logger.LogWarning("Still {Distance:F1} yalms from {Aetheryte} after teleport; rechecking arrival",
+                        distance, Task.targetAetheryte);
+                    ProgressContext = null;
+                    _recheckingLanding = true;
+                    _continueAt = DateTime.Now + TeleportPollInterval;
+                    return ETaskResult.StillRunning;
+                }
+
+                if (_teleportAttempts >= MaxTeleportAttempts)
+                    throw new TaskException($"Teleport to {Task.targetAetheryte} did not arrive after retry ({distance:F1} yalms away).");
             }
 
-            if (clientState.TerritoryType == _overrideExpectedTerritoryId || clientState.TerritoryType == Task.ExpectedTerritoryId)
-                return ETaskResult.TaskComplete;
-
+            if (DoTeleport())
+            {
+                _departureTerritoryId = territoryId;
+                _teleportAttempts++;
+                _recheckingLanding = false;
+            }
             return ETaskResult.StillRunning;
         }
 
@@ -446,7 +483,7 @@ internal static class AetheryteShortcut
                 if (!aetheryteFunctions.IsTeleportUnlocked())
                     throw new TaskException("Teleport is not unlocked, attune to any aetheryte first.");
 
-                _continueAt = DateTime.Now.AddSeconds(1);
+                _continueAt = DateTime.Now + TeleportPollInterval;
                 logger.LogTrace("Waiting for teleport cooldown...");
                 return false;
             }
@@ -515,7 +552,7 @@ internal static class AetheryteShortcut
         {
             // only relevant if we're actually near the s9 aetheryte at the end
             Vector3 playerPosition = objectTable[0]!.Position;
-            if (aetheryteData.CalculateDistance(playerPosition, clientState.TerritoryType, Task.TargetAetheryte) >= 20)
+            if (aetheryteData.CalculateDistance(playerPosition, clientState.TerritoryType, Task.TargetAetheryte) >= AetheryteArrivalDistance)
                 return false;
 
             Vector3 closestPoint = AetherytesToMoveFrom[Task.TargetAetheryte]
